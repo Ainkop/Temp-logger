@@ -3,271 +3,257 @@
 #include <LittleFS.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <time.h>
 
-// ---------- Seaded ----------
-#define ONE_WIRE_PIN   2
-#define HOP_US         (10ULL * 1000000ULL)   // ärkab iga 10s  (3600ULL * 1000000ULL)   // ärkab iga tund
-#define HOPS_PER_MEAS  3                      // mõõdab iga 30 s  
-//#define HOPS_PER_MEAS  6 mõõdab iga 6. tund = 4x päevas
-#define READS_PER_DAY  4
-#define AP_SSID        "Suvila-logger"
-#define AP_PASS        "muuda-mind-123"         // vähemalt 8 märki
-#define AP_CHANNEL     1
-#define AP_TIMEOUT_MS  (5UL * 60UL * 1000UL)
-#define TX_DBM         17.0f                    // kui toide kukub kokku, proovi 14.0f
-#define USE_11B        1
-#define RTC_MAGIC      0xC0FFEE42
+#define ONE_WIRE_PIN 2            // või 4, kumb sul töötab
+#define AP_SSID "Suvila-logger"
+#define AP_PASS "muuda-mind-123"
+#define SLEEP_SECONDS 3600        // ärkab iga tunni tagant
+#define MEASURE_EVERY 24          // mõõdab iga 24. ärkamisel = kord päevas
+#define WIFI_WINDOW_MS 300000UL   // WiFi on avatud 5 min
+#define LOG_FILE "/log.csv"
+
+struct RtcData {
+  uint32_t magic;
+  uint32_t nr;      // mõõtmiste arv
+  uint32_t cnt;     // ärkamiste loendur
+  uint32_t epoch;   // kohalik aeg (s) selle ärkamise algushetkel; 0 = teadmata
+};
+RtcData rtc;
+const uint32_t MAGIC = 0xA5A55A7C;   // uus väärtus, sest struktuur muutus
 
 OneWire oneWire(ONE_WIRE_PIN);
 DallasTemperature sensors(&oneWire);
 ESP8266WebServer server(80);
 
-struct RtcData { uint32_t magic; uint32_t hopsLeft; };
-RtcData gRtc;
-bool apDone = false;
-unsigned long lastActivity = 0;
-
-bool rtcLoad(RtcData &r) {
-  return ESP.rtcUserMemoryRead(0, (uint32_t*)&r, sizeof(r)) && r.magic == RTC_MAGIC;
-}
-void rtcSave(RtcData &r) {
-  r.magic = RTC_MAGIC;
-  ESP.rtcUserMemoryWrite(0, (uint32_t*)&r, sizeof(r));
-}
-void sleepFor(uint64_t us) {
-  if (us < 1000000ULL) us = 1000000ULL;
-  ESP.deepSleep(us);
-  delay(100);
-}
+bool fsOk = false;
+unsigned long wifiStart = 0;
 
 bool validTemp(float t) {
   return t != DEVICE_DISCONNECTED_C && t != 85.0;
 }
 
-uint32_t nextN() {
-  uint32_t n = 0;
-  File f = LittleFS.open("/n", "r");
-  if (f) { n = f.parseInt(); f.close(); }
-  n++;
-  f = LittleFS.open("/n", "w");
-  if (f) { f.print(n); f.close(); }
-  return n;
-}
-
-// ---------- Mõõtmine ----------
-void measureAndLog() {
-  sensors.begin();
-  sensors.setResolution(12);
-  int count = sensors.getDeviceCount();
-
-  float ground = NAN, air = NAN;
+float readTemp() {
+  float t = DEVICE_DISCONNECTED_C;
   for (int i = 0; i < 3; i++) {
     sensors.requestTemperatures();
-    float t0 = sensors.getTempCByIndex(0);
-    if (validTemp(t0)) {
-      ground = t0;
-      if (count > 1) {
-        float t1 = sensors.getTempCByIndex(1);
-        if (validTemp(t1)) air = t1;
-      }
-      break;
-    }
+    t = sensors.getTempCByIndex(0);
+    if (validTemp(t)) break;
     delay(200);
   }
-
-  uint32_t n = nextN();
-  bool newFile = !LittleFS.exists("/log.csv");
-  File f = LittleFS.open("/log.csv", "a");
-  if (f) {
-    if (newFile) f.print("nr,maa,ohk\n");
-    f.printf("%u,", (unsigned)n);
-    if (isnan(ground)) f.print("ERR,"); else f.printf("%.2f,", ground);
-    if (count > 1) { if (isnan(air)) f.print("ERR"); else f.printf("%.2f", air); }
-    f.print("\n");
-    f.close();
-  }
-  Serial.printf("Mõõdetud: maa=%.2f, andureid=%d\n", ground, count);
+  return t;
 }
 
-// ---------- Kokkuvõte ----------
-String getField(const String& line, int idx) {
-  int start = 0;
-  for (int i = 0; i < idx; i++) {
-    start = line.indexOf(',', start);
-    if (start < 0) return "";
-    start++;
-  }
-  int end = line.indexOf(',', start);
-  if (end < 0) end = line.length();
-  String s = line.substring(start, end);
-  s.trim();
-  return s;
+void saveRtc() {
+  ESP.rtcUserMemoryWrite(0, (uint32_t*)&rtc, sizeof(rtc));
 }
 
-bool isNum(const String& s) { return s.length() > 0 && s != "ERR"; }
+uint32_t nowEpoch() {
+  if (rtc.epoch == 0) return 0;
+  return rtc.epoch + millis() / 1000;
+}
 
-String buildSummary() {
-  File f = LittleFS.open("/log.csv", "r");
-  if (!f) return "Logi on tühi.";
+void formatTime(uint32_t e, char* buf, size_t len) {
+  if (e == 0) { buf[0] = 0; return; }
+  time_t tt = e;
+  struct tm* tmv = gmtime(&tt);
+  strftime(buf, len, "%Y-%m-%d %H:%M", tmv);
+}
 
-  unsigned int cnt = 0, errs = 0, frost = 0, marginal = 0;
-  unsigned int minN = 0, maxN = 0, minAirN = 0, nLast = 0;
-  float minT = 1000, maxT = -1000, sumT = 0, minAir = 1000;
-
+uint32_t countLogLines() {
+  File f = LittleFS.open(LOG_FILE, "r");
+  if (!f) return 0;
+  uint32_t lines = 0;
   while (f.available()) {
-    String line = f.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0 || !isdigit(line[0])) continue;
-
-    unsigned int n = getField(line, 0).toInt();
-    nLast = n;
-    String g = getField(line, 1), a = getField(line, 2);
-
-    if (isNum(g)) {
-      float t = g.toFloat();
-      cnt++; sumT += t;
-      if (t < minT) { minT = t; minN = n; }
-      if (t > maxT) { maxT = t; maxN = n; }
-      if (t <= 0.0) frost++;
-      else if (t <= 1.0) marginal++;
-    } else errs++;
-
-    if (isNum(a)) {
-      float t = a.toFloat();
-      if (t < minAir) { minAir = t; minAirN = n; }
-    }
+    if (f.read() == '\n') lines++;
   }
   f.close();
-
-  String s;
-  char b[160];
-  snprintf(b, sizeof(b), "Mõõtmisi: %u (vigaseid: %u), ~%.0f päeva<br>", cnt, errs, nLast / (float)READS_PER_DAY);
-  s += b;
-  if (cnt) {
-    snprintf(b, sizeof(b), "<b>MAA min:</b> %.2f °C (nr %u, ~%.1f. päev)<br>", minT, minN, minN / (float)READS_PER_DAY); s += b;
-    snprintf(b, sizeof(b), "MAA max: %.2f °C (nr %u, ~%.1f. päev)<br>", maxT, maxN, maxN / (float)READS_PER_DAY); s += b;
-    snprintf(b, sizeof(b), "MAA keskmine: %.2f °C<br>", sumT / cnt); s += b;
-    snprintf(b, sizeof(b), "Mõõtmisi &le; 0 °C: %u<br>Mõõtmisi 0...+1 °C: %u<br>", frost, marginal); s += b;
-  }
-  if (minAir < 999) {
-    snprintf(b, sizeof(b), "ÕHK min: %.2f °C (nr %u, ~%.1f. päev)<br>", minAir, minAirN, minAirN / (float)READS_PER_DAY); s += b;
-  }
-  return s;
+  return lines > 0 ? lines - 1 : 0;
 }
 
-// ---------- Veebileht ----------
+bool fsHasSpace() {
+  FSInfo info;
+  if (!LittleFS.info(info)) return false;
+  return (info.totalBytes - info.usedBytes) > 2048;
+}
+
+void measureAndLog() {
+  float t = readTemp();
+  rtc.nr++;
+
+  char ts[24];
+  formatTime(nowEpoch(), ts, sizeof(ts));
+
+  if (fsOk && fsHasSpace()) {
+    bool newFile = !LittleFS.exists(LOG_FILE);
+    File f = LittleFS.open(LOG_FILE, "a");
+    if (f) {
+      if (newFile) f.print("nr,aeg,maa\n");
+      if (validTemp(t)) f.printf("%u,%s,%.2f\n", (unsigned)rtc.nr, ts, t);
+      else              f.printf("%u,%s,ERR\n", (unsigned)rtc.nr, ts);
+      f.close();
+    } else {
+      Serial.println("Faili avamine ebaonnestus");
+    }
+  }
+  saveRtc();
+  Serial.printf("nr=%u aeg=%s t=%.2f\n", (unsigned)rtc.nr, ts, t);
+}
+
+void goToSleep() {
+  if (rtc.epoch != 0) {
+    rtc.epoch += millis() / 1000 + SLEEP_SECONDS;
+  }
+  saveRtc();
+  Serial.println("Magan...");
+  Serial.flush();
+  ESP.deepSleep(SLEEP_SECONDS * 1000000ULL);
+}
+
+// ---------- veebileht ----------
+
 void handleRoot() {
-  lastActivity = millis();
+  float now = readTemp();
+  size_t sz = 0;
+  File f = LittleFS.open(LOG_FILE, "r");
+  if (f) { sz = f.size(); f.close(); }
+
+  char ts[24];
+  formatTime(nowEpoch(), ts, sizeof(ts));
+
   String p = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-             "<title>Suvila logger</title><style>"
-             "body{font-family:sans-serif;margin:16px;max-width:600px;line-height:1.5}"
-             "a.b,button{display:block;box-sizing:border-box;width:100%;padding:14px;margin:12px 0;"
-             "background:#185FA5;color:#fff;text-align:center;border:0;border-radius:8px;"
-             "font-size:18px;text-decoration:none}"
-             "button.r{background:#A32D2D}a.g{background:#5F5E5A}"
-             "</style></head><body><h2>Suvila logger</h2>";
-  p += buildSummary();
-  p += "<br>Järgmine mõõtmine ~" + String(gRtc.hopsLeft) + " h pärast.";
-  p += "<a class='b' href='/log.csv'>Lae alla log.csv</a>";
-  p += "<a class='b g' href='/done'>Valmis (mine magama)</a>";
-  p += "<button class='r' onclick=\"if(confirm('Kustutada kogu logi?'))location='/clear'\">Kustuta logi</button>";
+             "</head><body style='font-family:sans-serif;margin:16px'>"
+             "<h2>Temperatuuri logija</h2>";
+  p += "Praegu: " + (validTemp(now) ? String(now, 2) + " &deg;C" : String("ERR")) + "<br>";
+  p += "Logija kell: <span id='clk'>" + String(ts[0] ? ts : "seadmata") + "</span><br>";
+  p += "Mõõtmisi kokku: " + String(rtc.nr) + "<br>";
+  p += "Järgmine mõõtmine: " + String((MEASURE_EVERY - (rtc.cnt % MEASURE_EVERY)) % MEASURE_EVERY == 0
+         ? MEASURE_EVERY : (MEASURE_EVERY - (rtc.cnt % MEASURE_EVERY))) + " h pärast<br>";
+  p += "Logifaili suurus: " + String((unsigned)sz) + " baiti<br>";
+  p += "Failisüsteem: " + String(fsOk ? "OK" : "VIGA") + "<br><br>";
+  p += "<a href='/log.csv'>Lae alla log.csv</a><br><br>";
+  p += "<a href='/lognow'>Mõõda ja logi nüüd</a><br><br>";
+  p += "<a href='/clear'>Kustuta logi</a><br><br>";
+  p += "<a href='/sleep'>Mine magama kohe</a><br><br>";
+  p += "<button onclick='sync()'>Sea kell telefoni järgi</button>";
+  p += "<script>"
+       "function sync(){"
+       "var t=Math.floor(Date.now()/1000)-new Date().getTimezoneOffset()*60;"
+       "fetch('/settime?t='+t).then(r=>r.text()).then(x=>{"
+       "document.getElementById('clk').textContent=x;});}"
+       "sync();"
+       "</script>";
   p += "</body></html>";
   server.send(200, "text/html; charset=utf-8", p);
 }
 
+void handleSetTime() {
+  if (!server.hasArg("t")) { server.send(400, "text/plain", "puudub t"); return; }
+  uint32_t t = strtoul(server.arg("t").c_str(), NULL, 10);
+  if (t < 1700000000UL) { server.send(400, "text/plain", "vigane aeg"); return; }
+  rtc.epoch = t - millis() / 1000;
+  saveRtc();
+  char ts[24];
+  formatTime(nowEpoch(), ts, sizeof(ts));
+  server.send(200, "text/plain", ts);
+}
+
+void handleLogNow() {
+  measureAndLog();
+  server.sendHeader("Location", "/");
+  server.send(303);
+}
+
 void handleCsv() {
-  lastActivity = millis();
-  File f = LittleFS.open("/log.csv", "r");
-  if (!f) { server.send(404, "text/plain", "Logi on tühi"); return; }
+  File f = LittleFS.open(LOG_FILE, "r");
+  if (!f) { server.send(404, "text/plain", "Logi on tuhi"); return; }
   server.sendHeader("Content-Disposition", "attachment; filename=log.csv");
   server.streamFile(f, "text/csv");
   f.close();
 }
 
 void handleClear() {
-  lastActivity = millis();
-  LittleFS.remove("/log.csv");
-  LittleFS.remove("/n");
+  LittleFS.remove(LOG_FILE);
+  rtc.nr = 0;
+  saveRtc();
   server.sendHeader("Location", "/");
   server.send(303);
 }
 
-void handleDone() {
+void handleSleep() {
   server.send(200, "text/html; charset=utf-8",
-              "<html><body style='font-family:sans-serif;margin:16px'>"
-              "<h2>Valmis</h2>Seade läheb magama. Eemalda magnet lülitist.</body></html>");
-  delay(300);
-  apDone = true;
+              "<meta charset='utf-8'>Logija läheb magama. "
+              "Vajuta reset, et WiFi uuesti avada.");
+  delay(200);
+  goToSleep();
 }
 
-void runAccessPoint() {
-  Serial.begin(115200);
-  Serial.println("--- LOG START ---");
-  File f = LittleFS.open("/log.csv", "r");
-  if (f) { while (f.available()) Serial.write(f.read()); f.close(); }
-  Serial.println("--- LOG END ---");
+// ---------- setup / loop ----------
 
-#if USE_11B
-  WiFi.setPhyMode(WIFI_PHY_MODE_11B);
-#endif
-  WiFi.mode(WIFI_AP);
-  WiFi.softAP(AP_SSID, AP_PASS, AP_CHANNEL, 0, 2);
-  WiFi.setOutputPower(TX_DBM);
-
-  server.on("/", handleRoot);
-  server.on("/log.csv", handleCsv);
-  server.on("/clear", handleClear);
-  server.on("/done", handleDone);
-  server.begin();
-
-  lastActivity = millis();
-  while (!apDone && millis() - lastActivity < AP_TIMEOUT_MS) {
-    server.handleClient();
-    delay(2);
-  }
-
-  server.stop();
-  WiFi.softAPdisconnect(true);
-  WiFi.mode(WIFI_OFF);
-}
-
-// ---------- Põhiprogramm ----------
 void setup() {
   Serial.begin(115200);
-  delay(100);
-  Serial.println();
-  Serial.printf("Ärkasin, reset reason: %u\n", (unsigned)ESP.getResetInfoPtr()->reason);
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_OFF);
-  LittleFS.begin();
+  delay(50);
+  Serial.println("\nstart");
 
   uint32_t reason = ESP.getResetInfoPtr()->reason;
-  bool valid = rtcLoad(gRtc);
+  bool wifiMode = (reason != REASON_DEEP_SLEEP_AWAKE);
 
-  // magnet eemaldati (RST vabanes): WiFi-seanss
-  if (valid && reason == REASON_EXT_SYS_RST) {
-    runAccessPoint();
-    uint64_t used = (uint64_t)millis() * 1000ULL;
-    sleepFor(used < HOP_US ? HOP_US - used : 1000000ULL);
-  }
+  ESP.rtcUserMemoryRead(0, (uint32_t*)&rtc, sizeof(rtc));
+  bool firstBoot = (rtc.magic != MAGIC);
 
-  if (valid && reason == REASON_DEEP_SLEEP_AWAKE) {
-    if (gRtc.hopsLeft > 0) gRtc.hopsLeft--;
-    if (gRtc.hopsLeft == 0) {
-      measureAndLog();
-      gRtc.hopsLeft = HOPS_PER_MEAS;
-      
+  // ärkamine ilma mõõtmiseta: kiire tee tagasi magama
+  if (!wifiMode && !firstBoot) {
+    rtc.cnt++;
+    if (rtc.cnt % MEASURE_EVERY != 0) {
+      goToSleep();
     }
-  } else {
-    // esmakordne käivitus või toide katkes: mõõda kohe
-    measureAndLog();
-    gRtc.hopsLeft = HOPS_PER_MEAS;
   }
-  Serial.printf("hopsLeft=%u, magan\n", (unsigned)gRtc.hopsLeft);
-  Serial.flush();
-  rtcSave(gRtc);
-  sleepFor(HOP_US);
+
+  fsOk = LittleFS.begin();
+  if (!fsOk) {
+    Serial.println("FS vormindamine...");
+    LittleFS.format();
+    fsOk = LittleFS.begin();
+  }
+  Serial.printf("LittleFS: %s\n", fsOk ? "OK" : "VIGA");
+
+  if (firstBoot) {                         // toide peale: alusta uuesti
+    rtc.magic = MAGIC;
+    rtc.nr = fsOk ? countLogLines() : 0;
+    rtc.cnt = 0;
+    rtc.epoch = 0;
+    saveRtc();
+  }
+
+  sensors.begin();
+  sensors.setResolution(12);
+
+  if (!wifiMode) {                         // päevane mõõtmine
+    measureAndLog();
+    goToSleep();
+  }
+
+  // WiFi režiim (toide peale, reset või magnet): ei logi automaatselt
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_AP);
+  bool ok = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 2);
+  Serial.printf("softAP: %s, IP: %s\n", ok ? "OK" : "VIGA",
+                WiFi.softAPIP().toString().c_str());
+
+  server.on("/", handleRoot);
+  server.on("/settime", handleSetTime);
+  server.on("/lognow", handleLogNow);
+  server.on("/log.csv", handleCsv);
+  server.on("/clear", handleClear);
+  server.on("/sleep", handleSleep);
+  server.begin();
+  wifiStart = millis();
 }
 
-void loop() {}
+void loop() {
+  server.handleClient();
+  if (millis() - wifiStart > WIFI_WINDOW_MS) {
+    goToSleep();
+  }
+}
