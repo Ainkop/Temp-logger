@@ -1,5 +1,6 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266HTTPUpdateServer.h>
 #include <LittleFS.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
@@ -8,23 +9,26 @@
 #define ONE_WIRE_PIN 2            // või 4, kumb sul töötab
 #define AP_SSID "Suvila-logger"
 #define AP_PASS "muuda-mind-123"
-#define SLEEP_SECONDS 3600        // ärkab iga tunni tagant
-#define MEASURE_EVERY 24          // mõõdab iga 24. ärkamisel = kord päevas
+#define OTA_USER "admin"
+#define OTA_PASS "muuda-parool"   // MUUDA ära
+#define SLEEP_SECONDS 3600        // ärkab iga tunni tagant (testiks 10)
+#define MEASURE_EVERY 24          // mõõdab iga 24. ärkamisel (testiks 1)
 #define WIFI_WINDOW_MS 300000UL   // WiFi on avatud 5 min
 #define LOG_FILE "/log.csv"
 
 struct RtcData {
   uint32_t magic;
-  uint32_t nr;      // mõõtmiste arv
-  uint32_t cnt;     // ärkamiste loendur
+  uint32_t nr;
+  uint32_t cnt;
   uint32_t epoch;   // kohalik aeg (s) selle ärkamise algushetkel; 0 = teadmata
 };
 RtcData rtc;
-const uint32_t MAGIC = 0xA5A55A7C;   // uus väärtus, sest struktuur muutus
+const uint32_t MAGIC = 0xA5A55A7C;
 
 OneWire oneWire(ONE_WIRE_PIN);
 DallasTemperature sensors(&oneWire);
 ESP8266WebServer server(80);
+ESP8266HTTPUpdateServer httpUpdater;
 
 bool fsOk = false;
 unsigned long wifiStart = 0;
@@ -121,6 +125,8 @@ void handleRoot() {
   char ts[24];
   formatTime(nowEpoch(), ts, sizeof(ts));
 
+  uint32_t toNext = MEASURE_EVERY - (rtc.cnt % MEASURE_EVERY);
+
   String p = "<!DOCTYPE html><html><head><meta charset='utf-8'>"
              "<meta name='viewport' content='width=device-width,initial-scale=1'>"
              "</head><body style='font-family:sans-serif;margin:16px'>"
@@ -128,13 +134,13 @@ void handleRoot() {
   p += "Praegu: " + (validTemp(now) ? String(now, 2) + " &deg;C" : String("ERR")) + "<br>";
   p += "Logija kell: <span id='clk'>" + String(ts[0] ? ts : "seadmata") + "</span><br>";
   p += "Mõõtmisi kokku: " + String(rtc.nr) + "<br>";
-  p += "Järgmine mõõtmine: " + String((MEASURE_EVERY - (rtc.cnt % MEASURE_EVERY)) % MEASURE_EVERY == 0
-         ? MEASURE_EVERY : (MEASURE_EVERY - (rtc.cnt % MEASURE_EVERY))) + " h pärast<br>";
+  p += "Järgmine mõõtmine: ~" + String(toNext * SLEEP_SECONDS / 3600) + " h pärast<br>";
   p += "Logifaili suurus: " + String((unsigned)sz) + " baiti<br>";
   p += "Failisüsteem: " + String(fsOk ? "OK" : "VIGA") + "<br><br>";
   p += "<a href='/log.csv'>Lae alla log.csv</a><br><br>";
   p += "<a href='/lognow'>Mõõda ja logi nüüd</a><br><br>";
   p += "<a href='/clear'>Kustuta logi</a><br><br>";
+  p += "<a href='/update'>Uuenda koodi (OTA)</a><br><br>";
   p += "<a href='/sleep'>Mine magama kohe</a><br><br>";
   p += "<button onclick='sync()'>Sea kell telefoni järgi</button>";
   p += "<script>"
@@ -218,7 +224,7 @@ void setup() {
   }
   Serial.printf("LittleFS: %s\n", fsOk ? "OK" : "VIGA");
 
-  if (firstBoot) {                         // toide peale: alusta uuesti
+  if (firstBoot) {
     rtc.magic = MAGIC;
     rtc.nr = fsOk ? countLogLines() : 0;
     rtc.cnt = 0;
@@ -247,13 +253,15 @@ void setup() {
   server.on("/log.csv", handleCsv);
   server.on("/clear", handleClear);
   server.on("/sleep", handleSleep);
+  httpUpdater.setup(&server, "/update", OTA_USER, OTA_PASS);
   server.begin();
   wifiStart = millis();
 }
 
 void loop() {
   server.handleClient();
-  if (millis() - wifiStart > WIFI_WINDOW_MS) {
+  // ära maga, kui uuendus on pooleli
+  if (millis() - wifiStart > WIFI_WINDOW_MS && !Update.isRunning()) {
     goToSleep();
   }
 }
